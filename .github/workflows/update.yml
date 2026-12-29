@@ -1,0 +1,69 @@
+name: Update formulae
+
+on:
+  schedule:
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      package:
+        description: Package
+        type: choice
+        options: [all, moth, testolint]
+        default: all
+      dry_run:
+        description: Validate changes without pushing
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tap-updates
+  cancel-in-progress: false
+
+jobs:
+  moth:
+    if: github.event_name == 'schedule' || inputs.package == 'all' || inputs.package == 'moth'
+    uses: ./.github/workflows/ci.yml
+    with:
+      package: moth
+
+  testolint:
+    if: github.event_name == 'schedule' || inputs.package == 'all' || inputs.package == 'testolint'
+    uses: ./.github/workflows/ci.yml
+    with:
+      package: testolint
+
+  publish:
+    needs: [moth, testolint]
+    if: >-
+      !cancelled() && github.ref == 'refs/heads/main' && !inputs.dry_run &&
+      ((needs.moth.result == 'success' && needs.moth.outputs.patch != '') ||
+       (needs.testolint.result == 'success' && needs.testolint.outputs.patch != ''))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Commit only the exact patches that passed installation
+        env:
+          MOTH: ${{ needs.moth.result == 'success' && needs.moth.outputs.patch || '' }}
+          TESTOLINT: ${{ needs.testolint.result == 'success' && needs.testolint.outputs.patch || '' }}
+        run: |
+          set -euo pipefail
+          for patch in "$MOTH" "$TESTOLINT"; do
+            if [[ -n "$patch" ]]; then
+              printf '%s' "$patch" | base64 -d | git apply --index -
+            fi
+          done
+          git diff --cached --quiet && exit 0
+          git diff --cached --check
+          git diff --cached --name-status | while read -r status path; do
+            [[ "$status" == M && "$path" =~ ^Formula/(moth|moth-menu|testolint)\.rb$ ]] || exit 1
+          done
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m 'chore: update verified Homebrew releases'
+          git push origin HEAD:refs/heads/main

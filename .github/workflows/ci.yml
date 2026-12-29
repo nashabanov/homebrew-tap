@@ -1,0 +1,103 @@
+name: Check formulae
+
+on:
+  pull_request:
+    paths: ['Formula/**', 'scripts/**', '.github/workflows/**']
+  push:
+    branches: ['**']
+    paths: ['Formula/**', 'scripts/**', '.github/workflows/**']
+  workflow_call:
+    inputs:
+      package:
+        type: string
+        required: true
+    outputs:
+      patch:
+        description: Validated formula changes, encoded as base64
+        value: ${{ jobs.check.outputs.patch }}
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      patch: ${{ steps.plan.outputs.patch }}
+      moth: ${{ steps.plan.outputs.moth }}
+      testolint: ${{ steps.plan.outputs.testolint }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: python3 -B -m unittest discover -s scripts -v
+      - name: Verify published assets and select installation tests
+        id: plan
+        env:
+          PACKAGE: ${{ inputs.package }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$PACKAGE" ]]; then
+            patch="$RUNNER_TEMP/formula.patch"
+            python3 -B scripts/update.py --package "$PACKAGE" --dry-run > "$patch"
+            if [[ -s "$patch" ]]; then
+              cat "$patch"
+              git apply --index "$patch"
+              echo "patch=$(base64 -w0 "$patch")" >> "$GITHUB_OUTPUT"
+              echo "$PACKAGE=true" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            if ! git rev-parse --verify --quiet "$BASE^{commit}" >/dev/null; then
+              BASE=$(git hash-object -t tree /dev/null)
+            fi
+            files=$(git diff --name-only "$BASE" HEAD)
+            for package in moth testolint; do
+              if grep -Eq "^([.]github/workflows/|scripts/|Formula/${package}[.-])" <<< "$files"; then
+                echo "$package=true" >> "$GITHUB_OUTPUT"
+                python3 -B scripts/update.py --dry-run --package "$package"
+              fi
+            done
+          fi
+          for file in Formula/*.rb; do ruby -c "$file"; done
+          git diff --cached --check
+
+  mac:
+    needs: check
+    if: needs.check.outputs.moth || needs.check.outputs.testolint
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Apply proposed changes
+        if: needs.check.outputs.patch
+        env:
+          PATCH: ${{ needs.check.outputs.patch }}
+        run: printf '%s' "$PATCH" | base64 -D | git apply --index -
+      - if: needs.check.outputs.moth
+        run: bash scripts/test-brew.sh moth
+      - if: needs.check.outputs.moth
+        run: bash scripts/test-migration.sh
+      - if: needs.check.outputs.testolint
+        run: bash scripts/test-brew.sh testolint
+
+  linux:
+    needs: check
+    if: needs.check.outputs.testolint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Apply proposed changes
+        if: needs.check.outputs.patch
+        env:
+          PATCH: ${{ needs.check.outputs.patch }}
+        run: printf '%s' "$PATCH" | base64 -d | git apply --index -
+      - run: bash scripts/test-brew.sh testolint
